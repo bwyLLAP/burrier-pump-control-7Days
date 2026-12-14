@@ -9,23 +9,43 @@ import pandas as pd
 import streamlit as st
 
 from burrier_llm_planner.services.pump_status import ZONE, daily_scada_text, operating_windows
+from burrier_llm_planner.services.reservoir_estimate import estimate_storage
 
 
-def pump_status_html(windows, *, layout="strip"):
+def _json(value) -> str:
+    return json.dumps(value).replace("</", "<\\/")
+
+
+def pump_status_html(windows, *, layout="strip", reservoir=None):
     payload = [{"start": int(w.start.timestamp()*1000), "end": int(w.end.timestamp()*1000),
                 "on": w.on,"source": w.source,"startClipped": w.start_clipped,
                 "endClipped": w.end_clipped} for w in windows]
     template = Path(__file__).with_name("pump_status.html").read_text(encoding="utf-8")
     scada = _scada_panel(windows) if layout == "panel" else ""
-    return template.replace("__SCADA__", scada).replace("__WINDOWS__", json.dumps(payload).replace("</","<\\/")).replace(
-        'class="status"', 'class="status panel"' if layout == "panel" else 'class="status"', 1,
-    )
+    return (template.replace("__SCADA__", scada)
+            .replace("__WINDOWS__", _json(payload))
+            .replace("__RESERVOIR__", _json(_reservoir_payload(windows, reservoir)))
+            .replace('class="status"', 'class="status panel"' if layout == "panel" else 'class="status"', 1))
 
 
-def render_pump_status(*, original=None, rolling=None, actual_runs=(), replaced_dates=(), layout="strip"):
+def _reservoir_payload(windows, reservoir):
+    """Estimated storage trajectory, or None when no reservoir settings are given."""
+    if not reservoir:
+        return None
+    settings = dict(reservoir)
+    label = settings.pop("demand_label", "")
+    try:
+        trajectory = estimate_storage(windows, **settings)
+    except ValueError:
+        return None
+    return trajectory.payload(demand_label=label)
+
+
+def render_pump_status(*, original=None, rolling=None, actual_runs=(), replaced_dates=(),
+                       layout="strip", reservoir=None):
     windows = operating_windows(original=original, rolling=rolling,
         actual_runs=actual_runs, replaced_dates=replaced_dates)
-    st.iframe(pump_status_html(windows, layout=layout), height="content")
+    st.iframe(pump_status_html(windows, layout=layout, reservoir=reservoir), height="content")
 
 
 def _scada_panel(windows):
