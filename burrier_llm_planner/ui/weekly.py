@@ -15,9 +15,6 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from burrier_llm_planner.ui.pump_status import render_pump_status
-from burrier_llm_planner.services.reservoir_estimate import (
-    DEFAULT_START_STORAGE_ML, RESERVOIR_CAPACITY_ML, default_daily_demand_ml,
-)
 
 from burrier_llm_planner.optimization.aemo_weekly import (
     AEMOWeeklyInputs,
@@ -989,35 +986,6 @@ def render_weekly_workspace():
                 ),
             )
             min_daily = min_daily_setting if planning_mode == "Balanced" else 0.0
-        with st.expander("Bamarang reservoir (estimate)"):
-            demand_default = default_daily_demand_ml(monday.month)
-            reservoir_start = st.number_input(
-                "Storage at Monday 00:00 (ML)", min_value=0.0, max_value=RESERVOIR_CAPACITY_ML,
-                value=DEFAULT_START_STORAGE_ML, step=10.0, key="weekly_reservoir_start",
-                help=(
-                    "No level telemetry is connected. Enter the known Bamarang storage at the start of the "
-                    f"week. Default {DEFAULT_START_STORAGE_ML:,.0f} ML is 95% of {RESERVOIR_CAPACITY_ML:,.0f} ML."
-                ),
-            )
-            reservoir_demand = st.number_input(
-                "Daily demand (ML/day)", min_value=0.0, max_value=120.0,
-                value=demand_default, step=0.5, key=f"weekly_reservoir_demand_{monday.month}",
-                help=(
-                    f"Water drawn from Bamarang each day. Default {demand_default:.1f} ML/day is the "
-                    f"2025 {ENGLISH_MONTHS[monday.month - 1]} average of recorded consumption."
-                ),
-            )
-        demand_label = (
-            f"2025 {ENGLISH_MONTHS[monday.month - 1]} average"
-            if abs(reservoir_demand - default_daily_demand_ml(monday.month)) < 1e-9 else "operator entry"
-        )
-        reservoir_settings = {
-            "anchor": pd.Timestamp(monday).tz_localize(ZONE),
-            "start_ml": reservoir_start,
-            "daily_demand_ml": reservoir_demand,
-            "flow_lps": flow,
-            "demand_label": demand_label,
-        }
         st.caption(
             f"{planning_mode} · run ≥ {min_run:g} h · stop ≥ {min_stop:g} h · "
             f"daily minimum {min_daily:g} h · weekdays 16:00–20:00 blocked."
@@ -1500,7 +1468,7 @@ def render_weekly_workspace():
         plan_panel.error(frame_error)
     if frame is None or baseline_frame is None:
         with pump_panel:
-            render_pump_status(layout="panel", reservoir=reservoir_settings)
+            render_pump_status(layout="panel")
         plan_panel.info("Load prices to generate the weekly plan.")
         with st.expander("03 · Manual override", expanded=False, key="override_module"):
             st.caption("Load prices to record actual pumping and adjust the schedule.")
@@ -1514,8 +1482,7 @@ def render_weekly_workspace():
     result = st.session_state.get("weekly_result")
     with pump_panel:
         render_pump_status(original=frozen, rolling=result, actual_runs=saved_runs,
-                           replaced_dates=saved_replaced_dates, layout="panel",
-                           reservoir=reservoir_settings)
+                           replaced_dates=saved_replaced_dates, layout="panel")
     rolling_definition = st.session_state.get("weekly_rolling_base_definition")
     future_volume = result.pumped_volume_ml if result is not None else 0.0
     future_hours = result.pump_hours if result is not None else 0.0

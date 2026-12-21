@@ -8,51 +8,15 @@
 .panel .pump{grid-column:auto;min-width:0;border:0;padding:0;gap:10px}.panel .machine{width:clamp(44px,10vw,84px);height:auto}
 .scada{min-width:0;align-self:start;display:grid;gap:4px}.scada select,.scada textarea{width:100%;border:1px solid #ccd9de;border-radius:4px;padding:4px;color:inherit;background:white}.scada textarea{font:12px/1.4 monospace;height:5em;resize:vertical}.scada-actions{display:flex;align-items:center;justify-content:space-between;gap:4px}.scada button{background:white;border:1px solid #c7d8da;border-radius:4px;color:#17606b;cursor:pointer}
 @media(max-width:400px){.panel .pump,.panel .scada{grid-column:1/-1}.panel .grid{gap:12px}}
-.pump{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:18px;align-items:center}.panel .pump{grid-column:1/-1;padding-bottom:14px;border-bottom:1px solid #e5ecee}
-.panel .grid{grid-template-columns:repeat(3,minmax(0,1fr))}.panel .scada{order:3}
-.process{width:100%;height:auto;display:block;overflow:visible}.pump-icon{color:#81939d}.running .pump-icon{color:#187682}
-.pipe{fill:none;stroke:#c9d5da;stroke-width:9;stroke-linejoin:round}.pipe-flow,.supply{fill:none;stroke:#1e98a6;stroke-width:3;stroke-linejoin:round}
-.supply{stroke-dasharray:4 9;animation:flow 2.4s linear infinite;opacity:.8}
-.river{fill:#cfe8ec}.river-cap{fill:#1f6f7c;font-size:10px}.tank{fill:none;stroke:#7f939c;stroke-width:3.5;stroke-linejoin:round}.min-line{stroke:#c0392b;stroke-width:1.5;stroke-dasharray:5 4}
-.cap{fill:#536974;font-size:11px}.min-cap{fill:#a52229;font-size:10px}.tick{fill:#8a9ca4;font-size:9.5px}
-.wave{fill:url(#water-fill);animation:wave 3.2s linear infinite}.res-low .wave{fill:#e9b766}.res-breach .wave{fill:#e48c8f}
-.res{margin-top:12px;padding-top:10px;border-top:1px solid #e5ecee}.res .time{font-size:24px}.res .details{min-height:0;margin-top:2px}
-.res-rows{display:grid;grid-template-columns:auto 1fr;gap:3px 10px;margin:8px 0 6px;font-size:11.5px}.res-rows dt{color:#536974}.res-rows dd{margin:0;font-weight:600}
-#res-note{display:block;line-height:1.35}.res-warn{color:#a35b00}.res-bad{color:#a52229}
-@keyframes wave{to{transform:translateX(-40px)}}
-@media(prefers-reduced-motion:reduce){.supply,.wave{animation:none!important}}
-@media(max-width:600px){.pump{grid-template-columns:1fr}.panel .grid{grid-template-columns:1fr 1fr}.panel .scada{grid-column:1/-1}}
 </style></head><body><section class="status" aria-label="Scheduled pump status">
 <div class="head"><b>Scheduled pump status</b><small id="clock"></small></div>
-<div class="grid"><div id="pump" class="pump">
-<svg class="process" viewBox="0 0 600 192" role="img" aria-labelledby="process-title"><title id="process-title">Burrier pump delivering water through the rising main to Bamarang Reservoir</title>
-<defs><clipPath id="tank-clip"><rect x="394" y="30" width="132" height="128"/></clipPath>
-<linearGradient id="water-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7cc3cd"/><stop offset="1" stop-color="#3f9aa8"/></linearGradient></defs>
-<path class="river" d="M0 164q10-6 20 0t20 0t20 0t20 0V192H0Z"/>
-<text class="cap river-cap" x="4" y="187">Shoalhaven River</text>
-<path class="pipe" d="M40 172V105H84"/><path class="flow pipe-flow" d="M40 172V105H84"/>
-<svg x="80" y="40" width="120" height="110" viewBox="0 0 120 110" class="pump-icon" aria-hidden="true"><path d="M2 65H30M85 42H117" fill="none" stroke="currentColor" stroke-width="12"/><path d="M40 86L34 100H82L76 86" fill="#e7edef" stroke="currentColor" stroke-width="3"/><circle cx="58" cy="55" r="33" fill="#f1f6f7" stroke="currentColor" stroke-width="5"/><g id="impeller" fill="currentColor"><path d="M58 53Q35 22 51 27Q67 26 60 52M60 55Q91 32 86 48Q87 64 61 57M58 58Q81 89 65 84Q49 85 56 59M55 55Q24 78 29 62Q28 46 54 53"/><circle cx="58" cy="55" r="6"/></g></svg>
-<text class="cap" x="140" y="160" text-anchor="middle">Burrier WPS</text>
-<path class="pipe" d="M196 82H340V16H440V34"/><path class="flow pipe-flow" d="M196 82H340V16H440V34"/>
-<text class="cap" x="268" y="74" text-anchor="middle">Rising main</text>
-<g clip-path="url(#tank-clip)"><g id="water-level" transform="translate(0 97)"><path id="wave" class="wave" d="M354 0q10-5 20 0t20 0t20 0t20 0t20 0t20 0t20 0t20 0t20 0t20 0t20 0t20 0V200H354Z"/></g></g>
-<path class="min-line" d="M394 97H526"/><text class="cap min-cap" x="522" y="93" text-anchor="end">90% min</text>
-<path class="tank" d="M392 26V160H528V26"/>
-<text class="tick" x="386" y="34" text-anchor="end">100%</text><text class="tick" x="386" y="100" text-anchor="end">90%</text><text class="tick" x="386" y="161" text-anchor="end">80%</text>
-<text class="cap" x="460" y="176" text-anchor="middle">Bamarang Reservoir</text>
-<path class="pipe" d="M528 146H598"/><path class="supply" d="M528 146H598"/>
-<text class="cap" x="596" y="136" text-anchor="end">To supply</text>
-</svg>
-<div class="pump-info"><div class="label">According to the active schedule</div><div id="state" class="state">No schedule</div><small id="source">Load prices and generate a plan</small>
-<div id="res" class="res" hidden><div class="label">Bamarang storage · estimated</div><div id="res-level" class="time">—</div><div id="res-meta" class="details"></div>
-<dl class="res-rows"><dt>Trend</dt><dd id="res-trend">—</dd><dt>Above 90% min</dt><dd id="res-headroom">—</dd><dt>Lowest ahead</dt><dd id="res-low">—</dd><dt>End of plan</dt><dd id="res-end">—</dd></dl>
-<small id="res-note"></small></div></div></div>
+<div class="grid"><div id="pump" class="pump"><svg class="machine" viewBox="0 0 120 110" aria-hidden="true"><path d="M2 65H30M85 42H117" fill="none" stroke="currentColor" stroke-width="12"/><path d="M40 86L34 100H82L76 86" fill="#e7edef" stroke="currentColor" stroke-width="3"/><circle cx="58" cy="55" r="33" fill="#f1f6f7" stroke="currentColor" stroke-width="5"/><g id="impeller" fill="currentColor"><path d="M58 53Q35 22 51 27Q67 26 60 52M60 55Q91 32 86 48Q87 64 61 57M58 58Q81 89 65 84Q49 85 56 59M55 55Q24 78 29 62Q28 46 54 53"/><circle cx="58" cy="55" r="6"/></g><path class="flow" d="M1 65H24M94 42H120" fill="none" stroke="#1e98a6" stroke-width="3"/></svg><div><div class="label">According to the active schedule</div><div id="state" class="state">No schedule</div><small id="source">Load prices and generate a plan</small></div></div>
 __SCADA__
 <div><div id="elapsed-label" class="label">Current window · elapsed</div><div id="elapsed" class="time">—</div><div id="current-meta" class="details">No current schedule coverage</div><small id="current-range"></small></div>
 <div><div class="next-row"><div class="label">Next window</div><span id="next-state" class="tag">—</span></div><div id="next-duration" class="time">—</div><div id="next-meta" class="details">No next window available</div><small id="next-range"></small></div></div>
 <div class="footer"><span>Schedule indication only · no SCADA connection</span><span>Clock updates every second · Australia/Sydney</span></div>
 <p id="announce" class="sr" role="status" aria-live="polite"></p></section>
-<script id="windows" type="application/json">__WINDOWS__</script><script id="reservoir" type="application/json">__RESERVOIR__</script><script>
+<script id="windows" type="application/json">__WINDOWS__</script><script>
 'use strict';
 const windows=JSON.parse(document.getElementById('windows').textContent),$=id=>document.getElementById(id);
 const fmt=new Intl.DateTimeFormat('en-AU',{timeZone:'Australia/Sydney',weekday:'short',day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit',hour12:false});
@@ -81,43 +45,6 @@ function update(now=Date.now()){
  $('next-meta').textContent=next&&next.on!==null?(next.startClipped?'Plan available in ':'Starts in ')+duration(next.start-now)+(next.endClipped?' · to end of loaded plan':''):'No next window in loaded plan';
  $('next-range').textContent=next&&next.on!==null?fmt.format(next.start)+' → '+fmt.format(next.end):'';
  const state=label(current);if(state!==lastState){$('announce').textContent=known?'Scheduled pump state '+state:'No schedule at the current time';lastState=state;}
- updateReservoir(now);
-}
-const res=JSON.parse(document.getElementById('reservoir').textContent||'null');
-const ml=new Intl.NumberFormat('en-AU',{maximumFractionDigits:0}),ml1=new Intl.NumberFormat('en-AU',{minimumFractionDigits:2,maximumFractionDigits:2});
-const pct=v=>(v/res.capacity*100).toFixed(1)+'%';
-function storageAt(t){
- const p=res.points;if(p.length<2||t<p[0][0]||t>p[p.length-1][0])return null;
- for(let i=0;i<p.length-1;i++){const [a,va]=p[i],[b,vb]=p[i+1];
-  if(t>=a&&t<=b&&b>a){const f=(t-a)/(b-a);return {v:va+(vb-va)*f,rate:(vb-va)/((b-a)/3.6e6)};}}
- return null;
-}
-function setWater(v){
- const lo=res.capacity*.8,hi=res.capacity,y=158-(Math.min(Math.max(v,lo-60),hi+8)-lo)/(hi-lo)*122;
- $('water-level').setAttribute('transform','translate(0 '+y.toFixed(1)+')');
- $('pump').classList.toggle('res-breach',v<res.minimum);
- $('pump').classList.toggle('res-low',v>=res.minimum&&v<res.minimum+res.demand*2);
-}
-function updateReservoir(now){
- if(!res)return;$('res').hidden=false;
- const p=res.points,first=p[0],last=p[p.length-1],at=storageAt(now);
- let v,where;
- if(at){v=at.v;where='Now · '+clockFmt.format(now).slice(0,5);}
- else if(p.length<2||now<first[0]){v=first[1];where='Assumed level at '+fmt.format(first[0]);}
- else{v=last[1];where='At end of plan · '+fmt.format(last[0]);}
- setWater(v);
- $('res-level').textContent=ml.format(v)+' ML';
- $('res-meta').textContent=pct(v)+' of '+ml.format(res.capacity)+' ML · '+where;
- if(v>res.capacity){$('res-meta').innerHTML+=' · <span class="res-bad">above capacity, check start level</span>';}
- $('res-trend').innerHTML=at?(at.rate>=0?'▲ +'+ml1.format(at.rate)+' ML/h · filling':'▼ '+ml1.format(at.rate)+' ML/h · drawing down'):'—';
- const head=v-res.minimum,days=res.demand>0?head/res.demand:Infinity;
- $('res-headroom').innerHTML=head>=0?ml.format(head)+' ML ≈ '+(isFinite(days)?days.toFixed(1)+' days of demand':'no demand'):'<span class="res-bad">'+ml.format(-head)+' ML below minimum</span>';
- if(p.length>=2&&now<=last[0]){
-  let low={v,t:now};for(const [t,pv] of p){if(t>now&&pv<low.v)low={v:pv,t};}
-  $('res-low').innerHTML='<span class="'+(low.v<res.minimum?'res-bad':low.v<res.minimum+res.demand*2?'res-warn':'')+'">'+ml.format(low.v)+' ML ('+pct(low.v)+')</span> · '+fmt.format(low.t);
- }else $('res-low').textContent='—';
- $('res-end').textContent=p.length>=2?ml.format(last[1])+' ML ('+pct(last[1])+') · '+fmt.format(last[0]):'Generate a plan to project storage';
- $('res-note').textContent='Estimate only, no level telemetry. Assumes '+ml.format(res.start)+' ML at '+fmt.format(first[0])+', inflow '+ml1.format(res.inflowPerHour)+' ML/h while pumping, demand '+res.demand.toFixed(1)+' ML/day'+(res.demandLabel?' ('+res.demandLabel+')':'')+'.';
 }
 if(document.getElementById('scada-data')?.textContent){
  const days=JSON.parse($('scada-data').textContent), field=$('scada-text');
