@@ -232,17 +232,37 @@ def build_original_schedule(
 ) -> FrozenSchedule:
     """Optimise the full calendar week using only its pre-week forecast."""
     frame = select_week(forecast, monday)
+    issued_at = pd.Timestamp(forecast.run_datetime)
+    if issued_at.tzinfo is None:
+        issued_at = issued_at.tz_localize(NEM_ZONE)
+    return build_original_schedule_from_prices(
+        monday=monday, frame=frame, issued_at=issued_at, source_name=forecast.source_name,
+        target_ml=target_ml, pump_settings=pump_settings,
+    )
+
+
+def build_original_schedule_from_prices(
+    *, monday: date, frame: pd.DataFrame, issued_at: pd.Timestamp, source_name: str,
+    target_ml: float, pump_settings: dict,
+) -> FrozenSchedule:
+    """Optimise the full calendar week from a complete local-time price frame.
+
+    The pump stays off before ``issued_at``: a Monday 05:30 forecast cannot
+    schedule pumping that would already have started.
+    """
+    issued_at = pd.Timestamp(issued_at).tz_convert(ZONE)
+    times = pd.DatetimeIndex(frame["DateTime"])
+    fixed = np.full(len(times), np.nan)
+    fixed[np.asarray(times < issued_at)] = 0.0
     result = run_aemo_weekly_optimization(AEMOWeeklyInputs(
         timestamps=pd.DatetimeIndex(frame["DateTime"]),
         price_aud_per_mwh=frame["Price"].to_numpy(float),
         weekly_target_ml=float(target_ml), prorate_partial_days=False,
+        fixed_pump_on=fixed,
         **pump_settings,
     ))
-    issued_at = pd.Timestamp(forecast.run_datetime)
-    if issued_at.tzinfo is None:
-        issued_at = issued_at.tz_localize(NEM_ZONE)
     return frozen_schedule_from_result(
-        monday=monday, source_name=forecast.source_name, issued_at=issued_at.tz_convert(ZONE),
+        monday=monday, source_name=source_name, issued_at=issued_at,
         weekly_target_ml=target_ml,
         parameters={key: float(value) for key, value in pump_settings.items()
                     if isinstance(value, (int, float))},

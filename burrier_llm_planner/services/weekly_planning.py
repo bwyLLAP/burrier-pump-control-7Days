@@ -104,3 +104,19 @@ def snapshot_csv(window: PD7DayPriceWindow) -> bytes:
 
 def fingerprint(window, monday, parameters) -> str:
     return hashlib.sha256(snapshot_csv(window) + str((monday, parameters)).encode()).hexdigest()
+
+
+def select_local_week(frame: pd.DataFrame, monday: date) -> pd.DataFrame:
+    """Align a Sydney interval-start price frame (e.g. Flow Power) to one calendar week."""
+    expected = week_intervals(monday)
+    index = pd.DatetimeIndex(frame["DateTime"]).tz_convert(LOCAL_ZONE)
+    series = pd.Series(pd.to_numeric(frame["Price"], errors="raise").to_numpy(float), index=index)
+    series = series[~series.index.duplicated(keep="last")]
+    aligned = series.reindex(expected)
+    missing = aligned[aligned.isna()]
+    if len(missing):
+        raise ValueError(
+            f"Forecast does not cover the week: {len(missing)} missing half-hours; "
+            f"first missing {missing.index[0]:%a %d %b %H:%M %Z}."
+        )
+    return cap_weekly_prices(pd.DataFrame({"DateTime": expected, "Price": aligned.to_numpy()}))

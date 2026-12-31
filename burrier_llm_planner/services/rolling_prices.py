@@ -19,6 +19,9 @@ import pandas as pd
 from requests import RequestException
 
 from .aemo_price import NEMWEB_PREDISPATCH_URL, parse_predispatch_zip
+from .flowpower_week_ahead import (
+    FLOWPOWER_SOURCE, FlowPowerArchive, FlowPowerForecast, FlowPowerForecastService,
+)
 from .kwatch_prices import KWatchPriceError, KWatchPriceService
 from .pd7day_price import PD7DayPriceService, PD7DayPriceWindow
 from .weekly_planning import cap_weekly_prices
@@ -58,6 +61,8 @@ class RollingPriceWindow:
     previous_actual_frame: pd.DataFrame | None = None
     previous_forecast: PD7DayPriceWindow | None = None
     original_forecast: PD7DayPriceWindow | None = None
+    previous_flowpower: FlowPowerForecast | None = None
+    original_flowpower: FlowPowerForecast | None = None
 
 
 def calendar_week_prices(
@@ -130,6 +135,7 @@ def compose_rolling_price_window(
     actual: pd.DataFrame,
     one_day: pd.DataFrame,
     seven_day: pd.DataFrame,
+    week_ahead: pd.DataFrame | None = None,
     historical_fallback: pd.DataFrame | None = None,
     actual_source: str = "Actual",
     one_day_source: str = "1-day forecast",
@@ -153,6 +159,7 @@ def compose_rolling_price_window(
     actual_frame = _normalise(actual, actual_source)
     one_day_frame = _normalise(one_day, one_day_source)
     seven_day_frame = _normalise(seven_day, "7-day forecast")
+    week_ahead_frame = _normalise(week_ahead, FLOWPOWER_SOURCE)
     fallback_frame = _normalise(
         historical_fallback, "Monday forecast fallback",
     )
@@ -170,12 +177,15 @@ def compose_rolling_price_window(
     # Keep the latest short forecast for the unfinished current half-hour as well.
     # Completed actual intervals still win during source-priority deduplication below.
     seven_day_frame = seven_day_frame[seven_day_frame["DateTime"] >= future_start]
+    # Elapsed Flow Power intervals only fill gaps where no actual price is available.
+    elapsed_week_ahead = week_ahead_frame[week_ahead_frame["DateTime"] < future_start]
+    week_ahead_frame = week_ahead_frame[week_ahead_frame["DateTime"] >= future_start]
 
     # Later concatenated sources win.  This makes the one-day forecast preferred
     # over PD7Day in its valid range, and actuals preferred for elapsed intervals.
     populated = [
         frame for frame in (
-            fallback_frame, seven_day_frame, one_day_frame, actual_frame,
+            fallback_frame, elapsed_week_ahead, seven_day_frame, week_ahead_frame, one_day_frame, actual_frame,
         ) if not frame.empty
     ]
     combined = pd.concat(populated, ignore_index=True).drop_duplicates("DateTime", keep="last")
@@ -220,7 +230,14 @@ def compose_rolling_price_window(
     # Preserve the underlying seven-day forecast separately.  The first-stage
     # optimiser uses it to allocate volume between days before the short-term
     # forecast is allowed to move tomorrow's operating window.
-    allocation = cap_weekly_prices(seven_day_frame.copy())
+    # Flow Power week-ahead prices replace AEMO PD7Day wherever they exist.
+    allocation_sources = [f for f in (seven_day_frame, week_ahead_frame) if not f.empty]
+    allocation = (
+        pd.concat(allocation_sources, ignore_index=True).drop_duplicates("DateTime", keep="last")
+        .sort_values("DateTime").reset_index(drop=True)
+        if allocation_sources else seven_day_frame
+    )
+    allocation = cap_weekly_prices(allocation.copy())
     return RollingPriceWindow(
         frame=combined,
         optimisation_frame=optimisation,
@@ -289,6 +306,17 @@ def _dispatch_half_hours(five_minute: pd.DataFrame) -> pd.DataFrame:
     grouped = frame.groupby("DateTime")["Price"].agg(["mean", "count"])
     grouped = grouped[grouped["count"] == 6]
     return grouped.reset_index().rename(columns={"mean": "Price"}).loc[:, ["DateTime", "Price"]]
+
+
+def _week_flowpower(monday: date, live: FlowPowerForecast | None) -> FlowPowerForecast | None:
+    """The Flow Power issue for a week's Original plan: archived, else today's if it is Monday."""
+    try:
+        return FlowPowerArchive().week_issue(monday)
+    except Exception as exc:
+        LOGGER.info("The Flow Power forecast for %s is not archived: %s", monday, exc)
+    if live is not None and live.issued_at is not None and live.issued_at.date() == monday:
+        return live
+    return None
 
 
 class RollingAEMOPriceService:
@@ -491,6 +519,7 @@ class RollingAEMOPriceService:
     def fetch(
         self, *, now: pd.Timestamp, display_monday: pd.Timestamp,
         strict_kwatch: bool = False,
+        use_flowpower_week_ahead: bool = False,
         original_fallback: pd.DataFrame | None = None,
     ) -> RollingPriceWindow:
         def load_actual(fetcher):
@@ -517,19 +546,19 @@ class RollingAEMOPriceService:
                     actual = load_actual(kwatch.fetch_actual)
                     actual_source = "KWatch actual"
                     source_names.append(
-                        "KWatch dispatch30mins + live 5min bridge"
-                        if not actual.empty else "KWatch actual unavailable · using Original"
+                        "Flow Power data actual (dispatch30mins + live 5min bridge)"
+                        if not actual.empty else "Flow Power data actual unavailable · using Original"
                     )
                 except KWatchPriceError as exc:
                     if strict_kwatch:
                         actual = pd.DataFrame(columns=["DateTime", "Price"])
-                        source_names.append("KWatch actual unavailable · using Original")
+                        source_names.append("Flow Power data actual unavailable · using Original")
                     else:
                         actual = None
                 except Exception as exc:
                     if strict_kwatch:
                         actual = pd.DataFrame(columns=["DateTime", "Price"])
-                        source_names.append("KWatch actual unavailable · using Original")
+                        source_names.append("Flow Power data actual unavailable · using Original")
                     else:
                         actual = None
                 try:
@@ -538,25 +567,25 @@ class RollingAEMOPriceService:
                 except KWatchPriceError as exc:
                     if strict_kwatch:
                         raise RollingPriceError(
-                            f"KWatch short-term forecast is unavailable. {exc}"
+                            f"Flow Power data short-term forecast is unavailable. {exc}"
                         ) from exc
                     else:
                         one_day = None
                 except Exception as exc:
                     if strict_kwatch:
                         raise RollingPriceError(
-                            "KWatch short-term forecast is unavailable. "
+                            "Flow Power data short-term forecast is unavailable. "
                             "The rolling price window was not loaded because it must include 1-day prices."
                         ) from exc
                     else:
                         one_day = None
                 if strict_kwatch and (one_day is None or one_day.empty):
                     raise RollingPriceError(
-                        "KWatch short-term forecast is unavailable. "
+                        "Flow Power data short-term forecast is unavailable. "
                         "The rolling price window was not loaded because it must include 1-day prices."
                     )
                 if one_day is not None and not one_day.empty:
-                    source_names.append("KWatch predispatch30mins")
+                    source_names.append("Flow Power data predispatch30mins")
             if actual is None:
                 actual = load_actual(self._actual_prices)
                 source_names.append("AEMO Dispatch")
@@ -564,9 +593,31 @@ class RollingAEMOPriceService:
                 one_day, one_day_name = self._one_day_prices()
                 source_names.append(one_day_name)
             pd7_service = PD7DayPriceService(session=self.session)
-            pd7 = pd7_service.fetch_latest()
-            seven_day = pd7.frame.copy()
-            seven_day["DateTime"] = _market_interval_starts(seven_day["DateTime"], 30)
+            try:
+                pd7 = pd7_service.fetch_latest()
+                seven_day = pd7.frame.copy()
+                seven_day["DateTime"] = _market_interval_starts(seven_day["DateTime"], 30)
+            except Exception as exc:
+                if not use_flowpower_week_ahead:
+                    raise
+                # Flow Power covers the planning week; AEMO only extends beyond it.
+                LOGGER.info("AEMO PD7Day unavailable in Flow Power mode: %s", exc)
+                pd7 = None
+                seven_day = pd.DataFrame(columns=["DateTime", "Price"])
+            week_ahead = None
+            flowpower = None
+            if use_flowpower_week_ahead:
+                try:
+                    flowpower = FlowPowerForecastService(
+                        session=self.session, archive_dir=self.cache_dir.parent / "flowpower_week_ahead",
+                    ).fetch()
+                except Exception as exc:
+                    raise RollingPriceError(
+                        f"Flow Power week-ahead forecast is unavailable. {exc} "
+                        "Use the AEMO backup or a saved snapshot instead."
+                    ) from exc
+                week_ahead = flowpower.frame
+                source_names.append(flowpower.source_name)
             monday_fallback = pd.DataFrame(columns=["DateTime", "Price"])
             monday_source: str | None = None
             monday_window = None
@@ -592,13 +643,14 @@ class RollingAEMOPriceService:
                 actual=actual,
                 one_day=one_day,
                 seven_day=seven_day,
+                week_ahead=week_ahead,
                 historical_fallback=monday_fallback,
                 actual_source=actual_source,
                 one_day_source=one_day_source,
                 now=now,
                 display_monday=display_monday,
             )
-            source_names.append(pd7.source_name)
+            source_names.append(pd7.source_name if pd7 is not None else "AEMO PD7Day unavailable")
             if monday_source is not None:
                 source_names.append(f"Monday fallback: {monday_source}")
             previous_monday = (pd.Timestamp(display_monday) - pd.DateOffset(days=7)).date()
@@ -607,8 +659,15 @@ class RollingAEMOPriceService:
             except Exception as exc:
                 LOGGER.info("Last week's AEMO forecast is unavailable: %s", exc)
                 previous_forecast = None
+            try:
+                previous_flowpower = FlowPowerArchive().week_issue(previous_monday)
+            except Exception as exc:
+                LOGGER.info("Last week's Flow Power forecast is not archived: %s", exc)
+                previous_flowpower = None
             return replace(
                 window, source_names=tuple(source_names), previous_forecast=previous_forecast,
+                previous_flowpower=previous_flowpower,
+                original_flowpower=_week_flowpower(pd.Timestamp(display_monday).date(), flowpower),
                 original_forecast=monday_window,
             )
         except RollingPriceError:
