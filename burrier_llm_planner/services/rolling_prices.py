@@ -36,6 +36,8 @@ DISPATCH_DASHBOARD_URL = "https://visualisations.aemo.com.au/aemo/apps/api/repor
 DASHBOARD_CACHE_NAME = "aemo_dashboard_5min_nsw1.csv"
 DISPATCH_NAME = re.compile(r"PUBLIC_DISPATCHIS_(\d{12})_\d+\.zip$", re.IGNORECASE)
 DISPATCH_ARCHIVE_NAME = re.compile(r"PUBLIC_DISPATCHIS_(\d{8})\.zip$", re.IGNORECASE)
+PLANNING_DAY_START_HOUR = 6  # Flow Power publishes at about 05:30 Sydney time.
+PLANNING_DAYS = 7  # Includes the planning day itself.
 LOGGER = logging.getLogger(__name__)
 
 
@@ -63,6 +65,29 @@ class RollingPriceWindow:
     original_forecast: PD7DayPriceWindow | None = None
     previous_flowpower: FlowPowerForecast | None = None
     original_flowpower: FlowPowerForecast | None = None
+    flowpower_only: bool = False
+    plan_end: pd.Timestamp | None = None
+    forecast_pending: bool = False
+
+
+def scheduled_plan_end(now: pd.Timestamp | datetime) -> pd.Timestamp:
+    """Midnight after the seventh planning day; a planning day starts at 06:00."""
+    current = pd.Timestamp(now)
+    current = current.tz_localize(ZONE_NAME) if current.tzinfo is None else current.tz_convert(ZONE_NAME)
+    first = current.normalize()
+    if current.hour < PLANNING_DAY_START_HOUR:
+        first -= pd.DateOffset(days=1)
+    return first + pd.DateOffset(days=PLANNING_DAYS)
+
+
+def complete_plan_end(now: pd.Timestamp | datetime, forecast: pd.DataFrame) -> pd.Timestamp:
+    """The scheduled end, or the last midnight the forecast reaches if it is late."""
+    last = pd.Timestamp(pd.DatetimeIndex(forecast["DateTime"]).max()).tz_convert(ZONE_NAME)
+    covered = (last + pd.Timedelta(minutes=30)).normalize()
+    end = min(scheduled_plan_end(now), covered)
+    if end <= pd.Timestamp(now):
+        raise RollingPriceError("The latest week-ahead forecast has expired. Try again later.")
+    return end
 
 
 def calendar_week_prices(
@@ -141,6 +166,7 @@ def compose_rolling_price_window(
     one_day_source: str = "1-day forecast",
     now: pd.Timestamp | datetime,
     display_monday: pd.Timestamp | datetime,
+    plan_end: pd.Timestamp | None = None,
 ) -> RollingPriceWindow:
     """Join completed actuals, short forecast, and long forecast by priority."""
     current = pd.Timestamp(now)
@@ -152,9 +178,13 @@ def compose_rolling_price_window(
     if current == current.floor("30min"):
         future_start = current
     default_end = monday + pd.Timedelta(days=7)
+    # Only the current week may end early, while Monday's forecast is awaited.
+    required_end = default_end
+    if plan_end is not None and monday <= current < default_end:
+        required_end = min(default_end, plan_end)
     optimisation_index = pd.date_range(
-        future_start, default_end, freq="30min", inclusive="left",
-    ) if future_start < default_end else pd.DatetimeIndex([], tz=ZONE_NAME)
+        future_start, required_end, freq="30min", inclusive="left",
+    ) if future_start < required_end else pd.DatetimeIndex([], tz=ZONE_NAME)
 
     actual_frame = _normalise(actual, actual_source)
     one_day_frame = _normalise(one_day, one_day_source)
@@ -163,6 +193,12 @@ def compose_rolling_price_window(
     fallback_frame = _normalise(
         historical_fallback, "Monday forecast fallback",
     )
+    if plan_end is not None:
+        # Prices for an incomplete last day are left out of the plan and the chart.
+        one_day_frame, seven_day_frame, week_ahead_frame, fallback_frame = (
+            item[item["DateTime"] < plan_end]
+            for item in (one_day_frame, seven_day_frame, week_ahead_frame, fallback_frame)
+        )
     actual_frame = actual_frame[actual_frame["DateTime"] < future_start]
     actual_frame = actual_frame.assign(
         ActualPrice=actual_frame["Price"].where(actual_frame["PriceSource"] == actual_source),
@@ -194,15 +230,15 @@ def compose_rolling_price_window(
 
     available_end = (
         combined["DateTime"].max() + pd.Timedelta(minutes=30)
-        if not combined.empty else default_end
+        if not combined.empty else required_end
     )
-    display_end = max(default_end, available_end)
+    display_end = max(required_end, available_end)
     display_index = pd.date_range(
         min(monday, future_start), display_end, freq="30min", inclusive="left",
     )
     combined = combined.set_index("DateTime").reindex(display_index)
     required_index = pd.date_range(
-        min(monday, future_start), default_end, freq="30min", inclusive="left",
+        min(monday, future_start), required_end, freq="30min", inclusive="left",
     )
     required_missing = combined.reindex(required_index)["Price"].isna()
     if required_missing.any():
@@ -246,6 +282,8 @@ def compose_rolling_price_window(
         default_display_end=default_end,
         retrieved_at=pd.Timestamp.now(tz="UTC"),
         previous_actual_frame=previous_actual,
+        plan_end=plan_end,
+        forecast_pending=plan_end is not None and plan_end < scheduled_plan_end(current),
     )
 
 
@@ -592,20 +630,17 @@ class RollingAEMOPriceService:
             if one_day is None:
                 one_day, one_day_name = self._one_day_prices()
                 source_names.append(one_day_name)
-            pd7_service = PD7DayPriceService(session=self.session)
-            try:
-                pd7 = pd7_service.fetch_latest()
-                seven_day = pd7.frame.copy()
-                seven_day["DateTime"] = _market_interval_starts(seven_day["DateTime"], 30)
-            except Exception as exc:
-                if not use_flowpower_week_ahead:
-                    raise
-                # Flow Power covers the planning week; AEMO only extends beyond it.
-                LOGGER.info("AEMO PD7Day unavailable in Flow Power mode: %s", exc)
-                pd7 = None
-                seven_day = pd.DataFrame(columns=["DateTime", "Price"])
-            week_ahead = None
-            flowpower = None
+            monday_date = pd.Timestamp(display_monday).date()
+            previous_monday = (pd.Timestamp(display_monday) - pd.DateOffset(days=7)).date()
+            empty = pd.DataFrame(columns=["DateTime", "Price"])
+            fallback, fallback_source = empty, None
+            if original_fallback is not None and not original_fallback.empty:
+                fallback = original_fallback.loc[:, ["DateTime", "Price"]].copy()
+                fallback_source = "saved Original weekly plan"
+            seven_day, week_ahead = empty, None
+            extras: dict[str, object] = {}
+            # The two modes never share forecasts: Flow Power data stands alone and
+            # the AEMO backup uses AEMO forecasts throughout.
             if use_flowpower_week_ahead:
                 try:
                     flowpower = FlowPowerForecastService(
@@ -618,58 +653,51 @@ class RollingAEMOPriceService:
                     ) from exc
                 week_ahead = flowpower.frame
                 source_names.append(flowpower.source_name)
-            monday_fallback = pd.DataFrame(columns=["DateTime", "Price"])
-            monday_source: str | None = None
-            monday_window = None
-            if original_fallback is not None and not original_fallback.empty:
-                monday_fallback = original_fallback.loc[:, ["DateTime", "Price"]].copy()
-                monday_source = "saved Original weekly plan"
+                original_flowpower = _week_flowpower(monday_date, flowpower)
+                if fallback_source is None and original_flowpower is not None:
+                    fallback = original_flowpower.frame.loc[:, ["DateTime", "Price"]].copy()
+                    fallback_source = original_flowpower.source_name
+                extras = {
+                    "flowpower_only": True, "original_flowpower": original_flowpower,
+                    "previous_flowpower": _week_flowpower(previous_monday, None),
+                }
             else:
-                try:
-                    monday_window = pd7_service.fetch_monday(
-                        pd.Timestamp(display_monday).date(),
-                    )
-                    monday_fallback = monday_window.frame.copy()
-                    monday_fallback["DateTime"] = _market_interval_starts(
-                        monday_fallback["DateTime"], 30,
-                    )
-                    monday_source = monday_window.source_name
-                except Exception:
-                    # The released Monday forecast is a low-priority resilience
-                    # source. Final current-week validation still prevents an
-                    # incomplete optimisation input.
-                    pass
+                pd7_service = PD7DayPriceService(session=self.session)
+                pd7 = pd7_service.fetch_latest()
+                seven_day = pd7.frame.copy()
+                seven_day["DateTime"] = _market_interval_starts(seven_day["DateTime"], 30)
+                source_names.append(pd7.source_name)
+
+                def aemo_monday(day):
+                    try:
+                        return pd7_service.fetch_monday(day)
+                    except Exception as exc:
+                        LOGGER.info("The AEMO forecast for %s is unavailable: %s", day, exc)
+                        return None
+
+                if fallback_source is None:
+                    monday_window = aemo_monday(monday_date)
+                    extras["original_forecast"] = monday_window
+                    if monday_window is not None:
+                        fallback = monday_window.frame.copy()
+                        fallback["DateTime"] = _market_interval_starts(fallback["DateTime"], 30)
+                        fallback_source = monday_window.source_name
+                extras["previous_forecast"] = aemo_monday(previous_monday)
             window = compose_rolling_price_window(
                 actual=actual,
                 one_day=one_day,
                 seven_day=seven_day,
                 week_ahead=week_ahead,
-                historical_fallback=monday_fallback,
+                historical_fallback=fallback,
                 actual_source=actual_source,
                 one_day_source=one_day_source,
                 now=now,
                 display_monday=display_monday,
+                plan_end=complete_plan_end(now, week_ahead if use_flowpower_week_ahead else seven_day),
             )
-            source_names.append(pd7.source_name if pd7 is not None else "AEMO PD7Day unavailable")
-            if monday_source is not None:
-                source_names.append(f"Monday fallback: {monday_source}")
-            previous_monday = (pd.Timestamp(display_monday) - pd.DateOffset(days=7)).date()
-            try:
-                previous_forecast = pd7_service.fetch_monday(previous_monday)
-            except Exception as exc:
-                LOGGER.info("Last week's AEMO forecast is unavailable: %s", exc)
-                previous_forecast = None
-            try:
-                previous_flowpower = FlowPowerArchive().week_issue(previous_monday)
-            except Exception as exc:
-                LOGGER.info("Last week's Flow Power forecast is not archived: %s", exc)
-                previous_flowpower = None
-            return replace(
-                window, source_names=tuple(source_names), previous_forecast=previous_forecast,
-                previous_flowpower=previous_flowpower,
-                original_flowpower=_week_flowpower(pd.Timestamp(display_monday).date(), flowpower),
-                original_forecast=monday_window,
-            )
+            if fallback_source is not None:
+                source_names.append(f"Monday fallback: {fallback_source}")
+            return replace(window, source_names=tuple(source_names), **extras)
         except RollingPriceError:
             raise
         except Exception as exc:

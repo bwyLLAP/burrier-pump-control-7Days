@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 import html
 import hashlib
@@ -24,7 +23,7 @@ from burrier_llm_planner.optimization.aemo_weekly import (
 )
 from burrier_llm_planner.services.pd7day_price import PD7DayPriceService, PD7DayPriceWindow
 from burrier_llm_planner.services.rolling_prices import (
-    RollingAEMOPriceService, RollingPriceWindow, VolumeCorrection, calendar_week_prices,
+    RollingAEMOPriceService, RollingPriceWindow, VolumeCorrection, calendar_week_prices, scheduled_plan_end,
 )
 from burrier_llm_planner.services.weekly_actuals import (
     ActualPumpRun, ActualRunSummary,
@@ -36,7 +35,7 @@ from burrier_llm_planner.services.weekly_comparison import (
     save_frozen_schedule, schedule_runs_for_day, states_for_runs,
 )
 from burrier_llm_planner.services.weekly_compensation import (
-    CompensationHorizon, RollingTailCapacityError, six_day_base,
+    next_week_steps,
     build_rolling_base_definition,
     compensation_day_summaries,
     fixed_states_outside_selected_dates,
@@ -59,13 +58,6 @@ ENGLISH_MONTHS = (
     "Jan", "Feb", "Mar", "Apr", "May", "Jun",
     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 )
-
-
-@dataclass(frozen=True)
-class SixDayContext:
-    horizon: CompensationHorizon
-    daily_floors: dict[date, int]
-    active_history: pd.Series
 
 
 def _help_icon(help_text: str) -> str:
@@ -798,7 +790,7 @@ def actual_editor_week_limits(monday: date) -> tuple[datetime, datetime]:
 
 
 def _create_frozen_reference(
-    *, monday: date, target: float, common_params: dict[str, float], window,
+    *, monday: date, target: float, common_params: dict[str, float], window, supersede: bool = False,
 ) -> FrozenSchedule:
     flowpower = getattr(window, "original_flowpower", None)
     if flowpower is not None:
@@ -807,8 +799,13 @@ def _create_frozen_reference(
             issued_at=flowpower.issued_at, source_name=flowpower.source_name,
             target_ml=target, pump_settings=common_params,
         )
-        save_frozen_schedule(_reference_root(), schedule)
+        save_frozen_schedule(_reference_root(), schedule, supersede=supersede)
         return schedule
+    if getattr(window, "flowpower_only", False):
+        raise ValueError(
+            "Flow Power has not published this Monday's forecast, or it was not archived. "
+            "It normally appears at about 05:30 on Monday. Load Flow Power data again after that."
+        )
     if not _is_rolling_window(window) and hasattr(window, "run_datetime"):
         reference_window = window
     elif getattr(window, "original_forecast", None) is not None:
@@ -1020,17 +1017,15 @@ def _render_last_week_comparison(
     if original is None and aemo is not None:
         try:
             original = _rebuild_last_week_schedule(previous_monday, aemo, settings)
-            note = (
-                f"Rebuilt from the AEMO forecast issued {original.issued_at:%a %d %b %H:%M} Sydney"
-                + (" because last week's Flow Power forecast was not archived." if flowpower is None else ".")
-            )
+            note = f"Rebuilt from the AEMO forecast issued {original.issued_at:%a %d %b %H:%M} Sydney."
         except (RuntimeError, ValueError) as exc:
             LOGGER.warning("Last week's AEMO rebuild failed: %s", exc)
             problems.append(f"AEMO forecast: {exc}")
     if original is None:
         st.markdown(f"**{label}** · Unavailable")
         st.caption(
-            "Last week's original forecast is unavailable from the Flow Power archive and AEMO. "
+            f"Last week's {'Flow Power' if getattr(price_window, 'flowpower_only', False) else 'AEMO'} "
+            "forecast is unavailable. "
             + " ".join(problems)
         )
         return
@@ -1223,7 +1218,7 @@ def render_weekly_workspace():
             disabled=not kwatch_key.strip(), key="weekly_load_kwatch",
             help=(
                 "Loads Flow Power actual and short-term prices and the Flow Power week-ahead forecast. "
-                "AEMO PD7Day only fills times beyond the Flow Power forecast."
+                "No AEMO forecast is mixed in."
             ),
         )
         load_aemo = aemo_action.button(
@@ -1255,7 +1250,9 @@ def render_weekly_workspace():
                         use_flowpower_week_ahead=load_kwatch,
                         original_fallback=(
                             frozen.frame.loc[:, ["DateTime", "Price"]]
-                            if frozen is not None else None
+                            if frozen is not None and (
+                                load_aemo or frozen.source_name.startswith("Flow Power")
+                            ) else None
                         ),
                     )
                 st.session_state.weekly_price_mode = mode
@@ -1272,6 +1269,12 @@ def render_weekly_workspace():
                     f"<div class='compact-price-status'>Ready · {html.escape(mode)}</div>",
                     unsafe_allow_html=True,
                 )
+                plan_end = getattr(window, "plan_end", None)
+                if plan_end is not None and scheduled_plan_end(now) > plan_end:
+                    st.info(
+                        f"Prices are complete to {plan_end - pd.Timedelta(days=1):%a %d %b}, so the plan ends "
+                        "there. Load prices again for the next day; new forecasts normally appear at about 05:30."
+                    )
             else:
                 st.markdown(
                     "<div class='compact-price-status'>Ready · saved forecast</div>",
@@ -1285,9 +1288,9 @@ def render_weekly_workspace():
             st.info("Enter the Flow Power data API key and load prices. Use the AEMO backup only if Flow Power is unavailable.")
         with st.expander("Price details and saved files"):
             st.caption(
-                "Flow Power data supplies actual, short-term and week-ahead prices; AEMO PD7Day only fills "
-                "times beyond the Flow Power week-ahead forecast. "
-                "The AEMO backup uses public AEMO sources for the complete window."
+                "Flow Power data supplies actual, short-term and week-ahead prices. "
+                "The AEMO backup uses AEMO prices for the complete window. The two are never mixed. "
+                "The plan covers seven days including today. A new day is added at 06:00."
             )
             if frozen is not None:
                 st.caption(f"Original weekly plan built from: {frozen.source_name}")
@@ -1341,7 +1344,13 @@ def render_weekly_workspace():
             if _is_rolling_window(window):
                 frame = window.optimisation_frame.copy()
                 display_frame = window.frame.copy()
-                baseline_frame = calendar_week_prices(display_frame, pd.Timestamp(monday, tz=ZONE))
+                plan_end = getattr(window, "plan_end", None)
+                next_week = pd.Timestamp(monday + timedelta(days=7), tz=ZONE)
+                if plan_end is not None and display_frame["DateTime"].max() < next_week - pd.Timedelta(minutes=30):
+                    # Early Monday: the latest forecast stops before this week ends.
+                    baseline_frame = display_frame.copy()
+                else:
+                    baseline_frame = calendar_week_prices(display_frame, pd.Timestamp(monday, tz=ZONE))
                 default_chart_range = [window.default_display_start, window.default_display_end]
             else:
                 frame = select_week(window, monday)
@@ -1409,6 +1418,12 @@ def render_weekly_workspace():
         minimum_daily_run_hours=min_daily,
         constrain_total_volume=True,
     )
+    supersede = (
+        frozen is not None and getattr(window, "original_flowpower", None) is not None
+        and not frozen.source_name.startswith("Flow Power")
+    )
+    if supersede:
+        frozen = None  # Built from AEMO earlier; Flow Power now covers this week.
     if baseline_frame is not None and frozen is None:
         attempt = (monday, target, tuple(common_params.items()))
         if (st.session_state.get("weekly_reference_attempt") != attempt
@@ -1418,6 +1433,7 @@ def render_weekly_workspace():
                 with st.spinner("Preparing the Original weekly plan…"):
                     frozen = _create_frozen_reference(
                         monday=monday, target=float(target), common_params=common_params, window=window,
+                        supersede=supersede,
                     )
                 st.session_state.pop("weekly_reference_error", None)
             except Exception as exc:
@@ -1481,7 +1497,7 @@ def render_weekly_workspace():
             (str(day), tuple((str(run.start), str(run.end)) for run in runs))
             for day, runs in sorted(planned_overrides.items())
         ),
-        "stage": "rolling-base-then-selected-compensation-v5",
+        "stage": "rolling-base-then-selected-compensation-v6",
     }
     current = _weekly_fingerprint(window, monday, rolling_fingerprint_params) if frame is not None else None
     if st.session_state.get("weekly_result_fingerprint") != current or current is None:
@@ -1514,10 +1530,16 @@ def render_weekly_workspace():
             st.session_state.pop("weekly_result", None)
             try:
                 with st.spinner("Building this week's plan, extending the rolling plan, then applying overrides…"):
+                        baseline_days = pd.DatetimeIndex(baseline_frame["DateTime"]).normalize().nunique()
                         baseline = run_aemo_weekly_optimization(AEMOWeeklyInputs(
                             timestamps=pd.DatetimeIndex(baseline_frame["DateTime"]),
                             price_aud_per_mwh=baseline_frame["Price"].to_numpy(float),
-                            weekly_target_ml=float(target), prorate_partial_days=False,
+                            weekly_target_ml=float(target) * baseline_days / 7,
+                            prorate_partial_days=baseline_days < 7,
+                            # Without an Original plan, do not count pumping before now.
+                            fixed_pump_on=np.where(
+                                pd.DatetimeIndex(baseline_frame["DateTime"]) < planning_now, 0.0, np.nan,
+                            ) if baseline_days < 7 else None,
                             **common_params,
                         ))
                         balance_times = pd.DatetimeIndex(frozen.frame["DateTime"]) if frozen is not None else baseline.timestamps
@@ -1575,58 +1597,31 @@ def render_weekly_workspace():
                             elapsed_state_steps=boundary_elapsed_steps,
                         )
                         horizon = current_week_prepared.horizon
-                        six_day_context = None
-                        try:
-                            rolling_definition = build_rolling_base_definition(
-                                timestamps=horizon.timestamps,
-                                current_week_times=current_week_plan.timestamps,
-                                current_week_pump_on=current_week_plan.pump_on,
-                                current_week_end=week_end,
-                                weekly_target_ml=float(target),
-                                interval_volume_ml=interval_volume_ml,
-                                minimum_daily_run_hours=min_daily,
-                                minimum_continuous_run_hours=min_run,
-                            )
-                            fixed = rolling_definition.fixed_pump_on
-                            target_steps = rolling_definition.target_steps
-                            floors = rolling_definition.minimum_steps_by_date
-                        except RollingTailCapacityError:
-                            if not _is_rolling_window(window):
-                                raise
-                            original = pd.Series(balance_states, index=balance_times)
-                            active = original.copy()
-                            previous = st.session_state.get("weekly_last_success")
-                            if previous is not None:
-                                prior_plan = previous[1]
-                                active = pd.Series(
-                                    prior_plan.pump_on, index=prior_plan.timestamps,
-                                ).combine_first(original).sort_index()
-                            next_original = None
-                            if horizon.timestamps[0].normalize() + pd.DateOffset(days=7) > week_end:
-                                next_original = load_frozen_schedule(_reference_root(), week_end.date())
-                            next_states = (
-                                next_original.frame.set_index("DateTime")["PumpOn"]
-                                if next_original is not None else original.iloc[:0]
-                            )
-                            try:
-                                horizon, fixed, target_steps, floors = six_day_base(
-                                    horizon, original=original, active=active,
-                                    next_week_original=next_states, minimum_daily_run_hours=min_daily,
-                                )
-                            except ValueError as exc:
-                                if not planned_overrides:
-                                    raise
-                                raise ValueError(
-                                    "The dates left after the future overrides cannot hold the weekly volume. "
-                                    "Remove or shorten an override."
-                                ) from exc
-                            boundary_initial_on, boundary_elapsed_steps = _boundary_pump_history(
-                                timestamps=active.index, pump_on=active.values,
-                                horizon_start=horizon.timestamps[0], actual_runs=history_runs,
-                                replaced_dates=history_dates,
-                            )
-                            six_day_context = SixDayContext(horizon, floors, active)
-                            rolling_definition = None
+                        # Volume this week cannot hold moves after Sunday.
+                        carry_steps = (
+                            current_week_prepared.plan.target_steps
+                            - int(np.rint(current_week_plan.pump_on[
+                                np.asarray(current_week_plan.timestamps < week_end)
+                            ]).sum())
+                        ) if week_planned else 0
+                        rolling_definition = build_rolling_base_definition(
+                            timestamps=horizon.timestamps,
+                            current_week_times=current_week_plan.timestamps,
+                            current_week_pump_on=current_week_plan.pump_on,
+                            current_week_end=week_end,
+                            weekly_target_ml=float(target),
+                            interval_volume_ml=interval_volume_ml,
+                            minimum_daily_run_hours=min_daily,
+                            minimum_continuous_run_hours=min_run,
+                            carry_steps=carry_steps,
+                        )
+                        fixed = rolling_definition.fixed_pump_on
+                        target_steps = rolling_definition.target_steps
+                        floors = rolling_definition.minimum_steps_by_date
+                        wanted_steps = current_week_prepared.plan.target_steps + next_week_steps(
+                            target, interval_volume_ml,
+                            len(pd.unique(horizon.timestamps[horizon.timestamps >= week_end].date)),
+                        )
                         rolling_allocation, rolling_base = _run_with_planned_overrides(
                             planned=planned_overrides,
                             horizon=horizon,
@@ -1639,7 +1634,7 @@ def render_weekly_workspace():
                             elapsed_state_steps=boundary_elapsed_steps,
                         )
                         planned_change_ml = (
-                            float(np.rint(rolling_base.pump_on).sum()) - target_steps
+                            float(np.rint(rolling_base.pump_on).sum()) - wanted_steps
                         ) * interval_volume_ml if planned_overrides else 0.0
                         prepared = prepare_compensation(
                             display_prices=display_frame,
@@ -1666,10 +1661,7 @@ def render_weekly_workspace():
                                 interval_volume_ml=interval_volume_ml,
                                 target_steps=prepared.plan.target_steps,
                                 fixed_pump_on=adjustment_fixed,
-                                minimum_steps_by_date={
-                                    day: max(steps, floors.get(day, 0) if six_day_context else 0)
-                                    for day, steps in prepared.plan.minimum_steps_by_date.items()
-                                },
+                                minimum_steps_by_date=prepared.plan.minimum_steps_by_date,
                                 maximum_steps_by_date=(
                                     prepared.plan.maximum_steps_by_date
                                 ),
@@ -1681,7 +1673,6 @@ def render_weekly_workspace():
                 st.session_state.weekly_planned_change_ml = planned_change_ml
                 st.session_state.weekly_result = result
                 st.session_state.weekly_last_success = (monday, result)
-                st.session_state.weekly_six_day_context = six_day_context
                 st.session_state.weekly_allocation_result = allocation_result
                 st.session_state.weekly_current_week_result = current_week_plan
                 st.session_state.weekly_rolling_base_result = rolling_base
@@ -1760,23 +1751,19 @@ def render_weekly_workspace():
             + "</div>",
             unsafe_allow_html=True,
         )
-        if result is not None and st.session_state.get("weekly_six_day_context"):
-            start = result.timestamps[0].normalize() + pd.DateOffset(days=1)
-            st.caption(
-                f"Six-day plan · {start:%d %b} to {result.timestamps[-1]:%d %b}. "
-                "Today's schedule is locked. Day seven has incomplete forecast prices."
-            )
-        elif rolling_definition is not None:
+        if result is not None and rolling_definition is not None:
             interval_volume_ml = flow * 0.5 * 3600 / 1_000_000
             current_week_base_ml = (
                 rolling_definition.current_week_steps * interval_volume_ml
             )
             tail_base_ml = rolling_definition.tail_target_steps * interval_volume_ml
             st.caption(
-                "Rolling base: "
-                f"{current_week_base_ml:.2f} ML in the rest of this week + "
-                f"{tail_base_ml:.2f} ML after Sunday. "
-                "The second amount is the weekly target minus the remaining plan for this week."
+                f"Base plan to {result.timestamps[-1]:%a %d %b}, before catch-up: "
+                f"{current_week_base_ml:.2f} ML in the rest of this week"
+                + (
+                    f" + {tail_base_ml:.2f} ML after Sunday. Each day after Sunday adds one seventh "
+                    "of the weekly target." if (result.timestamps >= week_end).any() else "."
+                )
             )
 
     planned_change_ml = st.session_state.get("weekly_planned_change_ml", 0.0)
@@ -1803,7 +1790,7 @@ def render_weekly_workspace():
         )
         st.caption(
             "The default view is the selected Monday-to-Sunday week. Drag the range slider to inspect "
-            "the additional forecast days. Pale green is the original weekly plan; stronger green "
+            "the days planned after Sunday. Pale green is the original weekly plan; stronger green "
             "with a dashed border is the adjusted rolling plan; blue shows recorded overrides, and blue "
             "with a dashed border shows future overrides."
         )
@@ -1819,13 +1806,11 @@ def render_weekly_workspace():
         override_label += f" · {len(planned_overrides)} future date{'s' if len(planned_overrides) != 1 else ''} fixed"
     override_panel = st.expander(override_label, expanded=False, key="override_module")
     with override_panel:
-        horizon_context = st.session_state.get("weekly_six_day_context")
-        last_planned_day = horizon_context.horizon.timestamps[-1].date() if horizon_context else date.max
         _render_future_overrides(
             planned=planned_overrides,
             available_dates=[
                 item.day for item in compensation_summaries
-                if item.available_hours >= 23 and item.day > now.date() and item.day <= last_planned_day
+                if item.available_hours >= 23 and item.day > now.date()
             ],
             result=result, frozen=frozen, flow_lps=flow,
             minimum_run_hours=min_run, minimum_stop_hours=min_stop,
@@ -1995,20 +1980,10 @@ def render_weekly_workspace():
             "Choose the future dates where the app may change the rolling base after a shortfall or excess pumping.",
             subpanel=True,
         )
-        six_day_context = (
-            st.session_state.get("weekly_six_day_context")
-            if st.session_state.get("weekly_rolling_base_result") is not None else None
+        st.caption(
+            "The rolling base first keeps this week's remaining plan and optimises the days after Sunday. "
+            "Only the override difference is then spread across the selected dates."
         )
-        if six_day_context:
-            st.caption("Today's schedule is locked. Select dates within the six-day plan for catch-up.")
-            last_day = six_day_context.horizon.timestamps[-1].date()
-            compensation_summaries = [item for item in compensation_summaries if item.day <= last_day]
-            selected_compensation_dates = {day for day in selected_compensation_dates if day <= last_day}
-        else:
-            st.caption(
-                "The rolling base first keeps this week's remaining plan and optimises the days after Sunday. "
-                "Only the override difference is then spread across the selected dates."
-            )
         for row_start in range(0, len(compensation_summaries), 2):
             compensation_columns = st.columns(2, gap="small")
             for column, summary in zip(
@@ -2096,7 +2071,6 @@ def render_weekly_workspace():
                         now=planning_now,
                         original_times=rolling_base.timestamps,
                         original_pump_on=rolling_base.pump_on,
-                        horizon=six_day_context.horizon if six_day_context else None,
                         selected_dates=selected_compensation_dates,
                         variance_ml=correction.actual_minus_planned_ml,
                         interval_volume_ml=interval_volume_ml,
@@ -2106,10 +2080,7 @@ def render_weekly_workspace():
                         base_pump_on=prepared.base_pump_on,
                         selected_dates=selected_compensation_dates,
                     )
-                    history = (
-                        six_day_context.active_history if six_day_context
-                        else frozen.frame.set_index("DateTime")["PumpOn"]
-                    )
+                    history = frozen.frame.set_index("DateTime")["PumpOn"]
                     boundary_initial_on, boundary_elapsed_steps = _boundary_pump_history(
                         timestamps=history.index,
                         pump_on=history.values,
@@ -2117,17 +2088,13 @@ def render_weekly_workspace():
                         actual_runs=tuple(history_runs),
                         replaced_dates=history_dates,
                     )
-                    compensation_floors = prepared.plan.minimum_steps_by_date.copy()
-                    if six_day_context:
-                        for day, floor in six_day_context.daily_floors.items():
-                            compensation_floors[day] = max(compensation_floors[day], floor)
                     allocation_result, revised = _run_bounded_rolling_plan(
                         horizon=prepared.horizon,
                         common_params=common_params,
                         interval_volume_ml=interval_volume_ml,
                         target_steps=prepared.plan.target_steps,
                         fixed_pump_on=adjustment_fixed,
-                        minimum_steps_by_date=compensation_floors,
+                        minimum_steps_by_date=prepared.plan.minimum_steps_by_date,
                         maximum_steps_by_date=prepared.plan.maximum_steps_by_date,
                         initial_pump_on=boundary_initial_on,
                         elapsed_state_steps=boundary_elapsed_steps,

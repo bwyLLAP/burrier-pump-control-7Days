@@ -179,8 +179,8 @@ def build_compensation_horizon(
 ) -> CompensationHorizon:
     """Return the continuous available horizon through D+7.
 
-    Seven-day prices allocate volume.  Only D+1 receives the latest short-term
-    price overlay when operating windows are refined.
+    Seven-day prices allocate volume.  Today and D+1 receive the latest
+    short-term price overlay when operating windows are refined.
     """
 
     current = pd.Timestamp(now)
@@ -214,8 +214,8 @@ def build_compensation_horizon(
         raise ValueError("The allocation forecast has an unresolved price gap.")
     operating = allocated.to_numpy(float).copy()
     tomorrow = current.date() + timedelta(days=1)
-    tomorrow_mask = np.asarray(expected.date == tomorrow)
-    operating[tomorrow_mask] = displayed.loc[tomorrow_mask, "Price"].to_numpy(float)
+    short_term_mask = np.asarray(expected.date <= tomorrow)
+    operating[short_term_mask] = displayed.loc[short_term_mask, "Price"].to_numpy(float)
     return CompensationHorizon(
         timestamps=expected,
         allocation_prices=allocated.to_numpy(float),
@@ -240,16 +240,22 @@ def base_states_for_horizon(
     return lookup.reindex(horizon, fill_value=0).to_numpy(int)
 
 
+def next_week_steps(weekly_target_ml: float, interval_volume_ml: float, days: int) -> int:
+    """Half-hours of pumping budgeted for ``days`` dates of next week."""
+    return int(np.ceil(float(weekly_target_ml) * days / 7 / interval_volume_ml - 1e-9))
+
+
 def build_rolling_base_definition(
     *, timestamps, current_week_times, current_week_pump_on,
     current_week_end: pd.Timestamp, weekly_target_ml: float,
     interval_volume_ml: float, minimum_daily_run_hours: float,
-    minimum_continuous_run_hours: float = 0.0,
+    minimum_continuous_run_hours: float = 0.0, carry_steps: int = 0,
 ) -> RollingBaseDefinition:
-    """Lock this week's remaining plan and assign the balance to the horizon tail.
+    """Lock this week's remaining plan and budget next week's days in proportion.
 
-    The combined rolling base target is one weekly target.  Therefore the tail
-    receives the weekly target minus the already scheduled current-week volume.
+    Each next-week date in the horizon receives one seventh of the weekly target.
+    ``carry_steps`` adds volume this week cannot hold because of future overrides,
+    or removes volume those overrides already pump.
     """
 
     horizon = _local_index(timestamps)
@@ -275,9 +281,11 @@ def build_rolling_base_definition(
     fixed = np.full(len(horizon), np.nan)
     fixed[current_mask] = projected[current_mask]
     current_steps = int(projected[current_mask].sum())
-    requested_steps = int(np.ceil(float(weekly_target_ml) / interval_volume_ml - 1e-9))
-    target_steps = max(current_steps, requested_steps)
-    tail_steps = target_steps - current_steps
+    tail_days = len(pd.unique(horizon[~current_mask].date))
+    tail_steps = max(0, next_week_steps(weekly_target_ml, interval_volume_ml, tail_days) + int(carry_steps))
+    if carry_steps > 0:
+        tail_steps = min(tail_steps, int((~current_mask).sum()))
+    target_steps = current_steps + tail_steps
     minimum_run_steps = int(np.ceil(minimum_continuous_run_hours / 0.5 - 1e-9))
     if tail_steps > 0 and minimum_run_steps > 0:
         current_values = projected[current_mask]
@@ -304,6 +312,9 @@ def build_rolling_base_definition(
         for day in pd.unique(tail_dates[~current_mask]):
             available = int(np.sum((tail_dates == day) & ~current_mask))
             minimum_steps[day] = int(np.ceil(daily_steps * min(1.0, available / 48)))
+        if carry_steps < 0 and sum(minimum_steps.values()) > tail_steps:
+            tail_steps = sum(minimum_steps.values())
+            target_steps = current_steps + tail_steps
         if sum(minimum_steps.values()) > tail_steps:
             raise ValueError(
                 "The rolling-horizon tail target is below the selected daily minimums."

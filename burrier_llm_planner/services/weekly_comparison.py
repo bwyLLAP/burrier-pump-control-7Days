@@ -189,12 +189,18 @@ def _reference_paths(root: Path, monday: date) -> tuple[Path, Path]:
     return directory / "metadata.json", directory / "schedule.csv"
 
 
-def save_frozen_schedule(root: Path, schedule: FrozenSchedule) -> Path:
-    """Persist once. A released schedule is never overwritten by later runs."""
+def save_frozen_schedule(root: Path, schedule: FrozenSchedule, *, supersede: bool = False) -> Path:
+    """Persist once. A released schedule is never overwritten by later runs.
+
+    ``supersede`` keeps the earlier files under a new name before saving.
+    """
 
     metadata_path, frame_path = _reference_paths(root, schedule.monday)
     if metadata_path.is_file() and frame_path.is_file():
-        return metadata_path.parent
+        if not supersede:
+            return metadata_path.parent
+        for path in (metadata_path, frame_path):
+            path.replace(path.with_name(f"superseded_{path.name}"))
     metadata_path.parent.mkdir(parents=True, exist_ok=True)
     schedule.frame.to_csv(frame_path, index=False, date_format="%Y-%m-%dT%H:%M:%S%z")
     metadata = {
