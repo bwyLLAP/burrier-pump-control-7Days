@@ -124,11 +124,14 @@ class KWatchPriceService:
         return combined.sort_values("DateTime").reset_index(drop=True)
 
     def fetch_predispatch(self, *, now) -> pd.DataFrame:
-        future_start = self._future_start(now)
+        # Include the unfinished half-hour. Actual or live prices still replace it
+        # when the price window is composed.
+        current = pd.Timestamp(now)
+        current = current.tz_localize(ZONE) if current.tzinfo is None else current.tz_convert(ZONE)
         forecast = self._interval_starts(
             self._request("predispatch30mins", 2), 30,
         )
-        forecast = forecast[forecast["DateTime"] >= future_start].copy()
+        forecast = forecast[forecast["DateTime"] >= current.floor("30min")].copy()
         if forecast.empty:
             return pd.DataFrame(columns=["DateTime", "Price"])
         return forecast.sort_values("DateTime").reset_index(drop=True).loc[:, ["DateTime", "Price"]]

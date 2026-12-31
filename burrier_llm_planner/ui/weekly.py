@@ -152,12 +152,15 @@ def build_weekly_figure(
     )
     for source in source_values:
         label, color = source_styles.get(source, (source, "#64748B"))
-        subset = working if "PriceSource" not in working.columns else working[working["PriceSource"] == source]
-        if subset.empty:
+        # Blank the other sources' times instead of dropping them, so a line never
+        # bridges a gap that another price source covers.
+        subset = working if "PriceSource" not in working.columns else working.assign(
+            Price=working["Price"].where(working["PriceSource"] == source))
+        if subset["Price"].isna().all():
             continue
         figure.add_trace(go.Scatter(
             x=subset["DisplayTime"], y=subset["Price"], name=label, mode="lines",
-            line=dict(color=color, width=2),
+            line=dict(color=color, width=2), connectgaps=False,
             legend="legend",
             customdata=np.full(len(subset), source, dtype=object),
             hovertemplate=(
